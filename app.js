@@ -567,6 +567,61 @@ function getLastWeightForExercise(exerciseName) {
   return bestWeight !== null ? bestWeight.toString() : null;
 }
 
+// ─── DETECTOR DE ESTANCAMIENTO (doble progresión) ──────────
+// Devuelve null si el ejercicio viene progresando o hay poco historial.
+// Si lleva 3+ sesiones con el MISMO peso, sugiere el próximo objetivo concreto.
+function getExerciseStall(exerciseName) {
+  if (!exerciseName || !workouts.length) return null;
+  const nameLower = exerciseName.toLowerCase().trim();
+
+  const hist = [];
+  for (const w of workouts) {
+    const ex = w.exercises.find(e => e.name.toLowerCase().trim() === nameLower);
+    if (!ex || !ex.sets || !ex.sets.length) continue;
+    const weight = Math.max(...ex.sets.map(s => parseFloat(s.weight) || 0));
+    if (weight <= 0) continue;
+    // mejores reps logradas CON ese peso
+    const reps = Math.max(...ex.sets
+      .filter(s => (parseFloat(s.weight) || 0) === weight)
+      .map(s => parseFloat(s.reps) || 0));
+    hist.push({ date: w.date, weight, reps });
+  }
+  if (hist.length < 3) return null;
+  hist.sort((a, b) => a.date.localeCompare(b.date));
+
+  const current = hist[hist.length - 1].weight;
+  // sesiones consecutivas (desde la última hacia atrás) con el mismo peso
+  let sessions = 0;
+  let bestReps = 0;
+  for (let i = hist.length - 1; i >= 0; i--) {
+    if (hist[i].weight !== current) break;
+    sessions++;
+    if (hist[i].reps > bestReps) bestReps = hist[i].reps;
+  }
+  if (sessions < 4) return null; // 1-3 sesiones con el mismo peso es progresión normal
+
+  // Doble progresión: primero subir reps, después el peso
+  const step = current < 20 ? 2 : 5;      // mancuernas chicas suben de a 2kg
+  const nextWeight = current + step;
+  const REP_JUMP = 12;                     // con 12+ reps ya te ganaste el salto
+  // Si no registrás reps (ej: fondos a máximo), solo sugerimos subir peso
+  const noReps = bestReps <= 0;
+  const readyForWeight = noReps || bestReps >= REP_JUMP;
+
+  return {
+    weight: current,
+    sessions,
+    bestReps,
+    nextWeight,
+    targetReps: bestReps + 2,
+    readyForWeight,
+    level: sessions >= 7 ? 'stall' : 'warn', // 7+ = estancado real, 4-6 = atención
+    msg: readyForWeight
+      ? `Subí a ${nextWeight} kg`
+      : `Llegá a ${bestReps + 2} reps, después ${nextWeight} kg`
+  };
+}
+
 function parseMaxReps(repsStr) {
   if (!repsStr) return '';
   const str = String(repsStr).trim();
@@ -1010,6 +1065,18 @@ function renderExBlock(ex, ei) {
 
   const allDone = ex.sets.every(s => s.done);
 
+  // Aviso de estancamiento con objetivo concreto
+  const stall = getExerciseStall(ex.name);
+  const stallHTML = stall ? `
+    <div style="margin:-2px 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.45;
+      background:${stall.level === 'stall' ? 'rgba(239,68,68,0.12)' : 'rgba(245,158,11,0.12)'};
+      border-left:3px solid ${stall.level === 'stall' ? '#ef4444' : '#f59e0b'}">
+      <strong style="color:${stall.level === 'stall' ? '#ef4444' : '#f59e0b'}">
+        ${stall.level === 'stall' ? '🔴' : '🟡'} ${stall.sessions} sesiones en ${stall.weight} kg
+      </strong>
+      <span style="color:var(--muted)"> → </span><strong>${stall.msg}</strong>
+    </div>` : '';
+
   return `
     <div class="ex-block" id="exblock-${ei}">
       <div class="ex-block-head">
@@ -1019,6 +1086,7 @@ function renderExBlock(ex, ei) {
         </button>
         <button class="btn btn-danger btn-sm" onclick="removeExercise(${ei})">✕</button>
       </div>
+      ${stallHTML}
       <div class="sets-grid" style="margin-bottom:8px">
         <div></div>
         <div class="set-label">REPS</div>
@@ -1334,8 +1402,47 @@ function renderAnal() {
   // Get all exercises for the selector
   const allExercises = [...new Set(workouts.flatMap(w => w.exercises.map(e => e.name)))];
 
+  // Ejercicios estancados, del más estancado al menos
+  const stalls = allExercises
+    .map(n => ({ name: n, s: getExerciseStall(n) }))
+    .filter(x => x.s)
+    .sort((a, b) => b.s.sessions - a.s.sessions);
+
+  const stallsHTML = stalls.length ? `
+    <div class="card" style="border-left:4px solid #ef4444">
+      <div class="card-title">
+        <span class="dot" style="background:#ef4444"></span>Estancados — próximo objetivo
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.5">
+        Doble progresión: primero subí las reps, cuando llegás al tope subís el peso.
+      </div>
+      ${stalls.map(({ name, s }) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;
+          padding:9px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
+          <div style="min-width:0">
+            <div style="font-size:13px;font-weight:600;line-height:1.35">
+              ${s.level === 'stall' ? '🔴' : '🟡'} ${name}
+            </div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px">
+              ${s.sessions} sesiones en ${s.weight} kg${s.bestReps > 0 ? ` · mejor ${s.bestReps} reps` : ''}
+            </div>
+          </div>
+          <div style="font-size:12px;font-weight:700;color:var(--accent-l);text-align:right;flex-shrink:0">
+            ${s.msg}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  ` : `
+    <div class="card" style="border-left:4px solid var(--success)">
+      <div class="card-title"><span class="dot" style="background:var(--success)"></span>Sin estancamientos</div>
+      <div style="font-size:13px;color:var(--muted)">Todos tus ejercicios vienen progresando. Seguí así 💪</div>
+    </div>
+  `;
+
   page.innerHTML = `
     <h2>Análisis</h2>
+    ${stallsHTML}
     <div class="chart-card">
       <div class="chart-title">Volumen por semana (kg)</div>
       <div class="chart-wrap"><canvas id="chart-vol"></canvas></div>
